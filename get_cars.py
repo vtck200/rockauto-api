@@ -3,9 +3,9 @@
 يجمع بيانات وصور هوندا أكورد (2002-2026) وتويوتا لاندكروزر (1998-2026).
 
 - البيانات: محركات كل سنة وأقسام قطعها وروابطها، من صفحات كتالوج RockAuto العامة.
-- الصور: صور السيارات نفسها لكل جيل، من ويكيميديا كومنز، مع اسم المصور والرخصة.
+- صور السيارات: لكل جيل، من ويكيميديا كومنز، مع اسم المصور والرخصة.
+- صور القطع: اللي تظهر في صفحات أقسام RockAuto، وفقط إذا كان robots.txt يسمح بها.
 
-صور القطع في RockAuto لا تُنزَّل، لأن ملف robots.txt عندهم يمنع البرامج من مجلدها.
 يمشي ببطء، ويتوقف إذا رفضه الموقع، ولا يتخطى أي حماية.
 إذا توقف، شغّله مرة ثانية ويكمل من آخر سنة وصل لها.
 
@@ -13,12 +13,13 @@
 """
 
 import csv
+import hashlib
 import json
 import re
 import shutil
 import time
 from pathlib import Path
-from urllib.parse import unquote_plus, urljoin
+from urllib.parse import unquote_plus, urljoin, urlparse
 from urllib.robotparser import RobotFileParser
 
 import httpx
@@ -31,6 +32,9 @@ AGENT = "rockauto-personal-lookup/1.0 (personal use)"
 PAGE_DELAY = 4  # ثواني بين كل صفحة وصفحة
 IMAGE_DELAY = 1
 IMAGES_PER_GENERATION = 12
+MAX_PART_IMAGES_PER_PAGE = 30
+MAX_EMPTY_PAGES = 15  # نوقف صور القطع بعد هذا العدد من الصفحات بدون أي صورة مسموحة
+IMAGE_TYPES = {"image/jpeg": ".jpg", "image/png": ".png", "image/webp": ".webp", "image/gif": ".gif"}
 
 OUT = Path("cars_data")
 PROGRESS = OUT / "progress.json"
@@ -139,7 +143,7 @@ def collect_data(client):
 
     rows = [row for car, _, _, years in CARS for y in years for row in done.get(f"{car} {y}", [])]
     write_csv(OUT / "data.csv", ["السيارة", "السنة", "المحرك", "قسم القطع", "الرابط"], rows)
-    return len(rows)
+    return rows
 
 
 def commons_get(client, url, params=None):
@@ -214,6 +218,91 @@ def collect_images(client):
     return len(credits)
 
 
+def safe_filename(value, fallback="image"):
+    return re.sub(r"[^\w.-]+", "_", value).strip("._")[:80] or fallback
+
+
+def image_candidates(soup, page_url):
+    """صور الصفحة اللي لها وصف، ومن نطاق RockAuto فقط."""
+    found = {}
+    for tag in soup.find_all("img"):
+        label = (tag.get("alt") or tag.get("title") or "").strip()
+        source = (tag.get("data-src") or tag.get("data-original") or tag.get("src") or "").strip()
+        if not label or not source:
+            continue
+        url = urljoin(page_url, source)
+        parsed = urlparse(url)
+        host = parsed.hostname or ""
+        if parsed.scheme == "https" and (host == "rockauto.com" or host.endswith(".rockauto.com")):
+            found.setdefault(url, label)
+    return list(found.items())[:MAX_PART_IMAGES_PER_PAGE]
+
+
+def rockauto_get(client, url, delay):
+    time.sleep(delay)
+    response = client.get(url)
+    if response.status_code in (403, 429):
+        raise Blocked(f"رمز {response.status_code}")
+    return response
+
+
+def collect_part_images(client, rows):
+    """ينزّل صور القطع من صفحات الأقسام، ويفحص robots.txt قبل كل صفحة وكل صورة."""
+    manifest = []
+    seen = set()
+    forbidden = empty_pages = 0
+    pages = {row[4]: row for row in rows}
+    try:
+        robots = load_robots(client)
+        for car, year, engine, section, page_url in pages.values():
+            if not robots.can_fetch(AGENT, page_url):
+                continue
+            page = rockauto_get(client, page_url, PAGE_DELAY)
+            if page.status_code != 200:
+                continue
+            soup = BeautifulSoup(page.text, "html.parser")
+            if "captcha" in str(page.url).lower():
+                raise Blocked("طلع اختبار كابتشا")
+
+            before = len(manifest)
+            for image_url, label in image_candidates(soup, str(page.url)):
+                if image_url in seen:
+                    continue
+                seen.add(image_url)
+                if not robots.can_fetch(AGENT, image_url):
+                    forbidden += 1
+                    continue
+                response = rockauto_get(client, image_url, IMAGE_DELAY)
+                kind = response.headers.get("content-type", "").split(";")[0].lower()
+                if response.status_code != 200 or kind not in IMAGE_TYPES:
+                    continue
+                folder = OUT / "part_images" / safe_filename(car) / str(year)
+                folder.mkdir(parents=True, exist_ok=True)
+                digest = hashlib.sha256(image_url.encode()).hexdigest()[:12]
+                path = folder / f"{safe_filename(label)}_{digest}{IMAGE_TYPES[kind]}"
+                path.write_bytes(response.content)
+                manifest.append([car, year, engine, section, label,
+                                 str(path.relative_to(OUT)), image_url, page_url])
+
+            if len(manifest) > before:
+                print(f"  {car} {year} {section}: {len(manifest) - before} صورة")
+            elif not manifest:
+                empty_pages += 1
+                if empty_pages >= MAX_EMPTY_PAGES:
+                    print(f"  فحصت {empty_pages} صفحة وما فيها صور مسموح تنزيلها، فوقفت هذا الجزء.")
+                    break
+    except Blocked as reason:
+        print(f"  توقفت صور القطع: {reason}")
+    except httpx.HTTPError as error:
+        print(f"  انقطع الاتصال: {type(error).__name__}")
+
+    if forbidden:
+        print(f"  {forbidden} صورة يمنعها robots.txt، فما نزّلتها.")
+    write_csv(OUT / "part_images.csv", ["السيارة", "السنة", "المحرك", "القسم", "وصف الصورة",
+                                        "الملف", "رابط الصورة", "صفحة القسم"], manifest)
+    return len(manifest)
+
+
 def main():
     OUT.mkdir(exist_ok=True)
     with httpx.Client(headers={"User-Agent": AGENT}, timeout=60, follow_redirects=True) as client:
@@ -221,8 +310,10 @@ def main():
         images = collect_images(client)
         print("\n2) البيانات من RockAuto (تاخذ وقت لأنها تمشي ببطء):")
         rows = collect_data(client)
+        print("\n3) صور القطع من صفحات الأقسام:")
+        part_images = collect_part_images(client, rows)
     shutil.make_archive("cars_data", "zip", OUT)
-    print(f"\nانتهى: {images} صورة و {rows} سطر بيانات.")
+    print(f"\nانتهى: {images} صورة سيارة، و{part_images} صورة قطعة، و{len(rows)} سطر بيانات.")
     print("كل شي في ملف cars_data.zip. اضغط عليه مطوّل في قائمة الملفات واختر Download.")
 
 
